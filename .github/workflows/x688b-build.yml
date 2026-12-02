@@ -1,0 +1,90 @@
+name: Tether X688B audio diagnostic
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/x688b-build.yml'
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout upstream Tether 1.3.3
+        uses: actions/checkout@v5
+        with:
+          repository: amirwmr/tether
+          ref: v1.3.3
+          persist-credentials: false
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+      - name: Apply diagnostic patch
+        shell: bash
+        run: |
+          cat > /tmp/x688b.patch <<'PATCH'
+          --- a/android/helper/src/main/java/app/tether/helper/CallAudio.kt
+          +++ b/android/helper/src/main/java/app/tether/helper/CallAudio.kt
+          @@ -430,18 +430,27 @@
+          -        for (m in if (captures) captureMethods else emptyList()) {
+          -            val r = JSONObject().put("name", "capture:$m")
+          +        // X688B diagnostic: retain the normal test, then check whether older
+          +        // Android audio implementations accept different PCM sample rates.
+          +        // Only the existing explicit self-test is affected; no audio is saved.
+          +        val testRates = if (Build.VERSION.SDK_INT == 30 && captures)
+          +            listOf(rate, 8000, 48000).distinct() else listOf(rate)
+          +        for (testRate in testRates) for (m in if (captures) captureMethods else emptyList()) {
+          +            val name = if (testRate == rate) "capture:$m" else "capture:$m@$testRate"
+          +            val r = JSONObject().put("name", name).put("sampleRate", testRate)
+          +            var c: Capture? = null
+                       try {
+          -                val c = openCapture(m, rate)
+          -                val buf = ShortArray(frame); var e = 0.0; var nz = 0; var got = 0
+          -                repeat(25) { val n = c.read(buf); if (n > 0) { e += rms(buf, n); nz += nonZero(buf, n); got += n } }
+          -                c.stop()
+          +                val opened = openCapture(m, testRate)
+          +                c = opened
+          +                val buf = ShortArray(testRate / 50); var e = 0.0; var nz = 0; var got = 0
+          +                repeat(25) { val n = opened.read(buf); if (n > 0) { e += rms(buf, n); nz += nonZero(buf, n); got += n } }
+                           r.put("ok", e / 25 > 1.0).put("note", "rms=%.1f%s".format(e / 25, when {
+                               got == 0 -> ": delivered nothing"
+                               nz == 0 -> ": only zeros (this phone gives this method no call audio)"
+                               else -> ""
+                           }))
+                       } catch (t: Throwable) {
+                           r.put("ok", false).put("note", describe(t))
+          +            } finally {
+          +                c?.stop()
+                       }
+                       res.put(r)
+                   }
+                   return JSONObject().put("methods", res).apply { chosen?.let { put("chosen", it) } }
+          PATCH
+          git apply --check /tmp/x688b.patch
+          git apply /tmp/x688b.patch
+          git diff --check
+      - name: Build and run helper tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :helper:testDebugUnitTest :app:assembleRelease
+      - name: Verify APK and prepare artifact
+        shell: bash
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk out/Tether-X688B-diagnostic.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose out/Tether-X688B-diagnostic.apk
+          (cd out && sha256sum Tether-X688B-diagnostic.apk > SHA256SUMS.txt)
+      - name: Upload diagnostic APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tether-X688B-diagnostic
+          path: out/
+          if-no-files-found: error
