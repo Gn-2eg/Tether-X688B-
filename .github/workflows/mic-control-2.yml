@@ -1,0 +1,115 @@
+name: Tether X688B MIC control diagnostic 2
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/mic-control-2.yml'
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout upstream Tether 1.3.3
+        uses: actions/checkout@v5
+        with:
+          repository: amirwmr/tether
+          ref: v1.3.3
+          persist-credentials: false
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+      - name: Apply MIC control patch
+        shell: bash
+        run: |
+          cat > /tmp/micctl2.patch <<'PATCH'
+          diff --git a/android/helper/src/main/java/app/tether/helper/CallAudio.kt b/android/helper/src/main/java/app/tether/helper/CallAudio.kt
+          index 8627f6f..edb46a2 100644
+          --- a/android/helper/src/main/java/app/tether/helper/CallAudio.kt
+          +++ b/android/helper/src/main/java/app/tether/helper/CallAudio.kt
+          @@ -131,6 +131,7 @@ object CallAudio {
+                       "voice_call" -> buildRecord(MediaRecorder.AudioSource.VOICE_CALL, rate)
+                       "voice_uplink" -> buildRecord(MediaRecorder.AudioSource.VOICE_UPLINK, rate)
+                       "voice_communication" -> buildRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate)
+          +            "mic" -> buildRecord(MediaRecorder.AudioSource.MIC, rate)
+                       "telephony_rx" -> buildRecord(MediaRecorder.AudioSource.DEFAULT, rate).also { r ->
+                           val dev = telephonyDevice(false) ?: run { r.release(); error("no telephony input device") }
+                           r.preferredDevice = dev
+          @@ -388,6 +389,7 @@ object CallAudio {
+                   val res = JSONArray()
+                   var chosen: String? = null
+                   val frame = rate / 50
+          +        res.put(micControl())
+                   for (m in methods) {
+                       val r = JSONObject().put("name", "inject:$m")
+                       var inj: Inject? = null
+          @@ -447,6 +449,28 @@ object CallAudio {
+                   return JSONObject().put("methods", res).apply { chosen?.let { put("chosen", it) } }
+               }
+           
+          +    /**
+          +     * Diagnostic control (X688B): can this process open a plain MIC AudioRecord at all, in or out of a call? One attempt
+          +     * at 16 kHz, about half a second read. Only the level is kept; no audio is stored or sent.
+          +     */
+          +    fun micControl(): JSONObject {
+          +        val r = JSONObject().put("name", "control:mic@16000")
+          +        var c: Capture? = null
+          +        try {
+          +            val cf = 16000 / 50
+          +            val opened = openCapture("mic", 16000)
+          +            c = opened
+          +            val cb = ShortArray(cf); var e = 0.0; var nz = 0; var got = 0
+          +            repeat(25) { val n = opened.read(cb); if (n > 0) { e += rms(cb, n); nz += nonZero(cb, n); got += n } }
+          +            r.put("ok", got > 0).put("note", "opened; rms=%.1f nonzero=%d frames=%d audioMode=%d uid=%d".format(e / 25, nz, got, audioMode(), android.os.Process.myUid()))
+          +        } catch (t: Throwable) {
+          +            r.put("ok", false).put("note", describe(t) + " audioMode=${audioMode()} uid=${android.os.Process.myUid()}")
+          +        } finally {
+          +            c?.stop()
+          +        }
+          +        return r
+          +    }
+          +
+               /** Milliseconds from [t0] to the read of the first frame whose level reaches [threshold] (null when none does). */
+               fun onsetMs(level: DoubleArray, readAt: LongArray, t0: Long, threshold: Double): Long? {
+                   if (threshold <= 0) return null
+          diff --git a/android/helper/src/main/java/app/tether/helper/HelperMain.kt b/android/helper/src/main/java/app/tether/helper/HelperMain.kt
+          index 446c2ce..289a0e1 100644
+          --- a/android/helper/src/main/java/app/tether/helper/HelperMain.kt
+          +++ b/android/helper/src/main/java/app/tether/helper/HelperMain.kt
+          @@ -40,6 +40,7 @@ object HelperMain {
+                           "probe" -> println(CallAudio.probe().toString(2))
+                           "diag" -> println(Diag.full(null).toString(2))
+                           "selftest" -> println(CallAudio.selfTest().toString(2))
+          +                "miccheck" -> println(CallAudio.micControl().toString(2)) // one MIC attempt at 16 kHz, no call needed, nothing saved
+                           "record" -> record(args[1], args[2].toInt(), args[3])
+                           "tone" -> tone(args[1], args[2].toInt())
+                           "param" -> { // param <key=value>... : set vendor audio parameters, then read each key back
+          PATCH
+          git apply --check /tmp/micctl2.patch
+          git apply /tmp/micctl2.patch
+          git diff --check
+      - name: Build and run helper tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :helper:testDebugUnitTest :app:assembleRelease
+      - name: Verify APK and prepare artifact
+        shell: bash
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk out/Tether-X688B-mic-control-2.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose out/Tether-X688B-mic-control-2.apk
+          (cd out && sha256sum Tether-X688B-mic-control-2.apk > SHA256SUMS.txt)
+      - name: Upload diagnostic APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tether-X688B-mic-control-2
+          path: out/
+          if-no-files-found: error
